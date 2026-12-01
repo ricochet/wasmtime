@@ -2020,26 +2020,37 @@ where
 }
 
 /// Represents a Component Model `error-context`.
+///
+/// Host values own their debug message and can be cloned or moved between stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorContext {
-    rep: u32,
+    debug_message: Arc<str>,
 }
 
 impl ErrorContext {
-    pub(crate) fn new(rep: u32) -> Self {
-        Self { rep }
+    /// Create an error context with the specified debug message.
+    pub fn new(debug_message: impl Into<Arc<str>>) -> Self {
+        Self {
+            debug_message: debug_message.into(),
+        }
+    }
+
+    /// Retrieve this error context's debug message.
+    pub fn debug_message(&self) -> &str {
+        &self.debug_message
     }
 
     /// Convert this `ErrorContext` into a [`Val`].
     pub fn into_val(self) -> Val {
-        Val::ErrorContext(ErrorContextAny(self.rep))
+        Val::ErrorContext(ErrorContextAny(self.debug_message))
     }
 
-    /// Attempt to convert the specified [`Val`] to a `ErrorContext`.
+    /// Attempt to convert the specified [`Val`] to an `ErrorContext`.
     pub fn from_val(_: impl AsContextMut, value: &Val) -> Result<Self> {
-        let Val::ErrorContext(ErrorContextAny(rep)) = value else {
+        let Val::ErrorContext(ErrorContextAny(message)) = value else {
             bail!("expected `error-context`; got `{}`", value.desc());
         };
-        Ok(Self::new(*rep))
+        Ok(Self::new(message.clone()))
     }
 
     fn lift_from_index(cx: &mut LiftContext<'_>, ty: InterfaceType, index: u32) -> Result<Self> {
@@ -2049,8 +2060,9 @@ impl ErrorContext {
                     .instance_mut()
                     .table_for_error_context(src)
                     .error_context_rep(index)?;
-
-                Ok(Self { rep })
+                let (state, _) = cx.concurrent_state_and_instance_mut();
+                let context = state.get_mut(TableId::<ErrorContextState>::new(rep))?;
+                Ok(Self::new(context.debug_msg.as_str()))
             }
             _ => func::bad_type_info(),
         }
@@ -2058,22 +2070,36 @@ impl ErrorContext {
 }
 
 pub(crate) fn lower_error_context_to_index<U>(
-    rep: u32,
+    debug_message: &str,
     cx: &mut LowerContext<'_, U>,
     ty: InterfaceType,
 ) -> Result<u32> {
-    match ty {
-        InterfaceType::ErrorContext(dst) => {
-            let (instance, counter) = cx
-                .instance_handle()
-                .id()
-                .get_mut_and_handle_counter(cx.store.0);
-            instance
-                .table_for_error_context(dst)
-                .error_context_insert(counter, rep)
-        }
-        _ => func::bad_type_info(),
+    let InterfaceType::ErrorContext(dst) = ty else {
+        return func::bad_type_info();
+    };
+    // Host values have no store ownership. Each lowering creates an independent
+    // guest reference, whose lifetime is managed by canonical error-context.drop.
+    let state = cx.store.0.concurrent_state_mut()?;
+    let table_id = state.push(ErrorContextState {
+        debug_msg: debug_message.to_owned(),
+    })?;
+    let global_index = TypeComponentGlobalErrorContextTableIndex::from_u32(table_id.rep());
+    state
+        .global_error_context_ref_counts
+        .insert(global_index, GlobalErrorContextRefCount(1));
+    let (instance, counter) = cx
+        .instance_handle()
+        .id()
+        .get_mut_and_handle_counter(cx.store.0);
+    let result = instance
+        .table_for_error_context(dst)
+        .error_context_insert(counter, table_id.rep());
+    if result.is_err() {
+        let state = cx.store.0.concurrent_state_mut()?;
+        state.global_error_context_ref_counts.remove(&global_index);
+        state.delete(table_id)?;
     }
+    result
 }
 // SAFETY: This relies on the `ComponentType` implementation for `u32` being
 // safe and correct since we lift and lower future handles as `u32`s.
@@ -2098,7 +2124,7 @@ unsafe impl func::Lower for ErrorContext {
         ty: InterfaceType,
         dst: &mut MaybeUninit<Self::Lower>,
     ) -> Result<()> {
-        lower_error_context_to_index(self.rep, cx, ty)?.linear_lower_to_flat(
+        lower_error_context_to_index(&self.debug_message, cx, ty)?.linear_lower_to_flat(
             cx,
             InterfaceType::U32,
             dst,
@@ -2111,7 +2137,7 @@ unsafe impl func::Lower for ErrorContext {
         ty: InterfaceType,
         offset: usize,
     ) -> Result<()> {
-        lower_error_context_to_index(self.rep, cx, ty)?.linear_lower_to_memory(
+        lower_error_context_to_index(&self.debug_message, cx, ty)?.linear_lower_to_memory(
             cx,
             InterfaceType::U32,
             offset,

@@ -3,6 +3,7 @@ use crate::component::ResourceAny;
 use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 use crate::prelude::*;
+use alloc::sync::Arc;
 use core::mem::MaybeUninit;
 use core::slice::{Iter, IterMut};
 use wasmtime_component_util::{DiscriminantSize, FlagsSize};
@@ -560,7 +561,7 @@ impl Val {
             }
             (InterfaceType::Stream(_), _) => unexpected(ty, self),
             (InterfaceType::ErrorContext(_), Val::ErrorContext(ErrorContextAny(rep))) => {
-                concurrent::lower_error_context_to_index(*rep, cx, ty)?.linear_lower_to_flat(
+                concurrent::lower_error_context_to_index(rep, cx, ty)?.linear_lower_to_flat(
                     cx,
                     InterfaceType::U32,
                     next_mut(dst),
@@ -733,7 +734,7 @@ impl Val {
             (InterfaceType::Stream(_), Val::Stream(s)) => s.linear_lower_to_memory(cx, ty, offset),
             (InterfaceType::Stream(_), _) => unexpected(ty, self),
             (InterfaceType::ErrorContext(_), Val::ErrorContext(ErrorContextAny(rep))) => {
-                concurrent::lower_error_context_to_index(*rep, cx, ty)?.linear_lower_to_memory(
+                concurrent::lower_error_context_to_index(rep, cx, ty)?.linear_lower_to_memory(
                     cx,
                     InterfaceType::U32,
                     offset,
@@ -1301,13 +1302,9 @@ fn unexpected<T>(ty: InterfaceType, val: &Val) -> Result<T> {
 
 /// Represents a component model `error-context`.
 ///
-/// Note that this type is not usable at this time as its implementation has not
-/// been filled out. There are no operations on this and there's additionally no
-/// ability to "drop" or deallocate this index.
-//
-// FIXME(#11161) this needs to be filled out implementation-wise
+/// Host error contexts own their message independently of any store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ErrorContextAny(pub(crate) u32);
+pub struct ErrorContextAny(pub(crate) Arc<str>);
 
 impl From<bool> for Val {
     fn from(b: bool) -> Self {

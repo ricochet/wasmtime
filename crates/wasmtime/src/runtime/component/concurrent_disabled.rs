@@ -25,7 +25,7 @@ fn should_have_failed_validation<T>(what: &str) -> Result<T> {
 }
 
 pub(crate) fn lower_error_context_to_index<U>(
-    _rep: u32,
+    _debug_message: &str,
     _cx: &mut LowerContext<'_, U>,
     _ty: InterfaceType,
 ) -> Result<u32> {
