@@ -53,6 +53,18 @@ pub struct FutureAny {
 }
 
 impl FutureAny {
+    pub(super) fn guest_payload(&self) -> Option<crate::component::Type> {
+        match &self.ty {
+            PayloadType::Guest(ty) => ty.ty(),
+            _ => None,
+        }
+    }
+    pub(super) fn with_guest_type(idx: HostResourceIndex, ty: FutureType) -> Self {
+        Self {
+            idx,
+            ty: PayloadType::Guest(ty),
+        }
+    }
     /// Relay a typed host producer whose guest-visible payload contains only portable values.
     /// Returns `None` for guest producers or payloads requiring handle relocation.
     #[cfg(feature = "std")]
@@ -190,6 +202,14 @@ unsafe impl ComponentType for FutureAny {
 }
 
 unsafe impl Lower for FutureAny {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        _ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        Ok(crate::component::Val::Future(self.clone()))
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         cx: &mut LowerContext<'_, T>,
@@ -274,6 +294,18 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    pub(super) fn guest_payload(&self) -> Option<crate::component::Type> {
+        match &self.ty {
+            PayloadType::Guest(ty) => ty.ty(),
+            _ => None,
+        }
+    }
+    pub(super) fn with_guest_type(idx: HostResourceIndex, ty: StreamType) -> Self {
+        Self {
+            idx,
+            ty: PayloadType::Guest(ty),
+        }
+    }
     /// Relay a typed host producer whose guest-visible payload contains only portable values.
     /// Returns `None` for guest producers or payloads requiring handle relocation.
     #[cfg(feature = "std")]
@@ -409,6 +441,14 @@ unsafe impl ComponentType for StreamAny {
 }
 
 unsafe impl Lower for StreamAny {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        _ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        Ok(crate::component::Val::Stream(self.clone()))
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         cx: &mut LowerContext<'_, T>,

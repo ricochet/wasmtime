@@ -856,18 +856,55 @@ impl<D> StreamProducer<D> for bytes::BytesMut {
     }
 }
 
+type LowerHostItem = fn(&mut UntypedWriteBuffer<'_>, &mut StoreOpaque, &types::Type) -> Result<Val>;
+
+enum HostInput<'a, T> {
+    Typed(&'a mut dyn WriteBuffer<T>),
+    Values {
+        input: UntypedWriteBuffer<'a>,
+        remaining: &'a mut usize,
+        ty: &'a types::Type,
+        lower: LowerHostItem,
+    },
+}
+
+impl<T: 'static> HostInput<'_, T> {
+    fn reborrow(&mut self) -> HostInput<'_, T> {
+        match self {
+            Self::Typed(input) => HostInput::Typed(&mut **input),
+            Self::Values {
+                input,
+                remaining,
+                ty,
+                lower,
+            } => HostInput::Values {
+                input: input.reborrow(),
+                remaining,
+                ty,
+                lower: *lower,
+            },
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Typed(input) => input.remaining().len(),
+            Self::Values { remaining, .. } => **remaining,
+        }
+    }
+}
+
 /// Represents the buffer for a host- or guest-initiated stream write.
 pub struct Source<'a, T> {
     id: TableId<TransmitState>,
-    host_buffer: Option<&'a mut dyn WriteBuffer<T>>,
+    host_buffer: Option<HostInput<'a, T>>,
 }
 
-impl<'a, T> Source<'a, T> {
+impl<'a, T: 'static> Source<'a, T> {
     /// Reborrow `self` so it can be used again later.
     pub fn reborrow(&mut self) -> Source<'_, T> {
         Source {
             id: self.id,
-            host_buffer: self.host_buffer.as_deref_mut(),
+            host_buffer: self.host_buffer.as_mut().map(HostInput::reborrow),
         }
     }
 
@@ -899,6 +936,9 @@ impl<'a, T> Source<'a, T> {
         T: 'static,
     {
         if let Some(input) = &mut self.host_buffer {
+            let HostInput::Typed(input) = input else {
+                bail!("expected typed host buffer")
+            };
             let count = input.remaining().len().min(buffer.remaining_capacity());
             buffer.move_from(*input, count);
         } else {
@@ -966,7 +1006,7 @@ impl<'a, T> Source<'a, T> {
 
             Ok(count.as_usize() - guest_offset.as_usize())
         } else if let Some(host_buffer) = &self.host_buffer {
-            Ok(host_buffer.remaining().len())
+            Ok(host_buffer.len())
         } else {
             bail_bug!("expected either WriteState::GuestReady or host buffer")
         }
@@ -1004,9 +1044,23 @@ impl Source<'_, Val> {
     /// Lift payload values using the canonical ABI of the writing guest.
     pub fn read_values<B: ReadBuffer<Val>>(
         &mut self,
-        store: impl AsContextMut,
+        mut store: impl AsContextMut,
         buffer: &mut B,
     ) -> Result<()> {
+        if let Some(HostInput::Values {
+            input,
+            remaining,
+            ty,
+            lower,
+        }) = &mut self.host_buffer
+        {
+            let count = (**remaining).min(buffer.remaining_capacity());
+            for _ in 0..count {
+                buffer.extend(iter::once(lower(input, store.as_context_mut().0, ty)?));
+                **remaining -= 1;
+            }
+            return Ok(());
+        }
         self.read_with(store, buffer, |cx, ty, buffer, address, offset, count| {
             let ty = ty.ok_or_else(|| format_err!("expected stream payload"))?;
             let count = count.min(buffer.remaining_capacity());
@@ -1060,7 +1114,10 @@ impl<'a> Source<'a, u8> {
     pub fn as_direct<D>(self, store: StoreContextMut<'a, D>) -> DirectSource<'a, D> {
         DirectSource {
             id: self.id,
-            host_buffer: self.host_buffer,
+            host_buffer: self.host_buffer.map(|input| match input {
+                HostInput::Typed(buf) => buf,
+                HostInput::Values { .. } => unreachable!(),
+            }),
             store,
         }
     }
@@ -1449,6 +1506,22 @@ impl FutureAny {
             SingleConsumer(consumer),
         )
     }
+
+    /// Read a guest or native producer as dynamic values using its WIT payload type.
+    pub fn pipe_typed_values<S: AsContextMut>(
+        self,
+        mut store: S,
+        payload: types::Type,
+        consumer: impl FutureConsumer<S::Data, Item = Val> + Unpin,
+    ) -> Result<()> {
+        let payload = self.guest_payload().unwrap_or(payload);
+        store.as_context_mut().set_consumer_with(
+            self.index(),
+            TransmitKind::Future,
+            SingleConsumer(consumer),
+            Some(payload),
+        )
+    }
 }
 
 impl<T> FutureReader<T> {
@@ -1679,6 +1752,20 @@ unsafe impl<T: ComponentType> ComponentType for FutureReader<T> {
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
 unsafe impl<T: ComponentType> func::Lower for FutureReader<T> {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        let types::Type::Future(payload) = ty else {
+            bail!("expected future")
+        };
+        Ok(Val::Future(FutureAny::with_guest_type(
+            self.idx,
+            payload.clone(),
+        )))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,
@@ -1834,6 +1921,22 @@ impl StreamAny {
         store
             .as_context_mut()
             .set_consumer(self.index(), TransmitKind::Stream, consumer)
+    }
+
+    /// Read a guest or native producer as dynamic values using its WIT payload type.
+    pub fn pipe_typed_values<S: AsContextMut>(
+        self,
+        mut store: S,
+        payload: types::Type,
+        consumer: impl StreamConsumer<S::Data, Item = Val> + Unpin,
+    ) -> Result<()> {
+        let payload = self.guest_payload().unwrap_or(payload);
+        store.as_context_mut().set_consumer_with(
+            self.index(),
+            TransmitKind::Stream,
+            consumer,
+            Some(payload),
+        )
     }
 }
 
@@ -2066,6 +2169,20 @@ unsafe impl<T: ComponentType> ComponentType for StreamReader<T> {
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
 unsafe impl<T: ComponentType> func::Lower for StreamReader<T> {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        let types::Type::Stream(payload) = ty else {
+            bail!("expected stream")
+        };
+        Ok(Val::Stream(StreamAny::with_guest_type(
+            self.idx,
+            payload.clone(),
+        )))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,
@@ -2280,6 +2397,14 @@ unsafe impl func::ComponentType for ErrorContext {
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
 unsafe impl func::Lower for ErrorContext {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        _ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        Ok(self.clone().into_val())
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         cx: &mut LowerContext<'_, T>,
@@ -2375,6 +2500,7 @@ pub(super) enum TransmitOrigin {
         /// Type-checks the producer's items against the guest-supplied payload.
         #[cfg(feature = "std")]
         relay: fn() -> Box<dyn Any>,
+        lower: LowerHostItem,
         typecheck: fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>,
     },
     GuestFuture(ComponentInstanceId, TypeFutureTableIndex),
@@ -2860,6 +2986,16 @@ impl<T> StoreContextMut<'_, T> {
             producer,
             TransmitOrigin::Host {
                 typecheck: types::typecheck_payload::<P::Item>,
+                lower: |buf, store, ty| {
+                    let buf = buf.get_mut::<P::Item>()?;
+                    let value = buf
+                        .remaining()
+                        .first()
+                        .ok_or_else(|| format_err!("empty host buffer"))?
+                        .lower_to_val(store, ty)?;
+                    buf.skip(1);
+                    Ok(value)
+                },
                 #[cfg(feature = "std")]
                 relay: host_relay::setup::<T, P::Item>,
             },
@@ -3075,24 +3211,37 @@ impl<T> StoreContextMut<'_, T> {
     }
 
     fn set_consumer<C: StreamConsumer<T>>(
+        self,
+        idx: HostResourceIndex,
+        kind: TransmitKind,
+        consumer: C,
+    ) -> Result<()> {
+        self.set_consumer_with(idx, kind, consumer, None)
+    }
+
+    fn set_consumer_with<C: StreamConsumer<T>>(
         mut self,
         idx: HostResourceIndex,
         kind: TransmitKind,
         consumer: C,
+        payload: Option<types::Type>,
     ) -> Result<()> {
         let token = StoreToken::new(self.as_context_mut());
         let id = self.0.host_reader_take(idx)?;
         let state = self.0.concurrent_state_mut()?;
         let id = state.get_mut(id)?.state;
         let transmit = state.get_mut(id)?;
+        let conversion = match (&transmit.origin, payload) {
+            (TransmitOrigin::Host { lower, .. }, Some(ty)) => Some((*lower, ty)),
+            _ => None,
+        };
         let consumer = Arc::new(LockedState::new(Box::pin(consumer)));
         let consume_with_buffer = {
             let consumer = consumer.clone();
-            async move |mut host_buffer: Option<&mut dyn WriteBuffer<C::Item>>| {
+            async move |mut host_buffer: Option<HostInput<'_, C::Item>>| {
                 let mut mine = consumer.take()?;
 
-                let host_buffer_remaining_before =
-                    host_buffer.as_deref_mut().map(|v| v.remaining().len());
+                let host_buffer_remaining_before = host_buffer.as_ref().map(HostInput::len);
 
                 let (result, cancelled) = future::poll_fn(|cx| {
                     tls::get(|store| {
@@ -3107,7 +3256,7 @@ impl<T> StoreContextMut<'_, T> {
                             token.as_context_mut(store),
                             Source {
                                 id,
-                                host_buffer: host_buffer.as_deref_mut(),
+                                host_buffer: host_buffer.as_mut().map(HostInput::reborrow),
                             },
                             cancel,
                         );
@@ -3152,7 +3301,7 @@ impl<T> StoreContextMut<'_, T> {
                         // shrinking, whereas for a guest writer it's tracked
                         // in `guest_offset`.
                         let consumed = match (host_buffer_remaining_before, host_buffer) {
-                            (Some(before), Some(after)) => before != after.remaining().len(),
+                            (Some(before), Some(after)) => before != after.len(),
                             _ => guest_offset > 0,
                         };
                         if count > 0 && !consumed {
@@ -3244,7 +3393,22 @@ impl<T> StoreContextMut<'_, T> {
                 transmit.read = ReadState::HostToHost {
                     accept: Box::new(move |input| {
                         let consume = consume_with_buffer.clone();
-                        async move { consume(Some(input.get_mut::<C::Item>()?)).await }.boxed()
+                        let conversion = conversion.clone();
+                        async move {
+                            if let Some((lower, ty)) = conversion {
+                                let mut remaining = input.len()?;
+                                consume(Some(HostInput::Values {
+                                    input: input.reborrow(),
+                                    ty: &ty,
+                                    remaining: &mut remaining,
+                                    lower,
+                                }))
+                                .await
+                            } else {
+                                consume(Some(HostInput::Typed(input.get_mut::<C::Item>()?))).await
+                            }
+                        }
+                        .boxed()
                     }),
                     buffer: Vec::new(),
                     limit: 0,

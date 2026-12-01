@@ -284,26 +284,20 @@ where
     }
 
     pub fn try_into_resource_any(self, mut store: impl AsContextMut) -> Result<ResourceAny> {
-        let HostResource {
-            rep,
-            state,
-            ty,
-            _marker: _,
-        } = self;
-        let store = store.as_context_mut();
-        let idx = match state.get() {
-            // A borrow has no host table entry, so it is carried directly in
-            // the `ResourceAny` and lowered into the guest at call time.
-            ResourceState::Borrow => {
-                return Ok(ResourceAny::new_borrow(rep, T::resource_type(ty)));
-            }
-            ResourceState::NotInTable => {
-                HostResourceTables::new_host(store.0)?.host_resource_lower_own(rep, None, None)?
-            }
+        self.take_resource_any(store.as_context_mut().0)
+    }
+
+    fn take_resource_any(&self, store: &mut crate::store::StoreOpaque) -> Result<ResourceAny> {
+        let ty = T::resource_type(self.ty);
+        let idx = match self.state.get() {
+            ResourceState::Borrow => return Ok(ResourceAny::new_borrow(self.rep, ty)),
+            ResourceState::NotInTable => HostResourceTables::new_host(store)?
+                .host_resource_lower_own(self.rep, None, None)?,
             ResourceState::Taken => bail!("host resource already consumed"),
             ResourceState::Index(idx) => idx,
         };
-        Ok(ResourceAny::new(idx, T::resource_type(ty), true))
+        self.state.swap(ResourceState::Taken);
+        Ok(ResourceAny::new(idx, ty, true))
     }
 }
 
@@ -335,6 +329,21 @@ where
     T: HostResourceType<D>,
     D: PartialEq + Send + Sync + Copy + 'static,
 {
+    fn lower_to_val(
+        &self,
+        store: &mut crate::store::StoreOpaque,
+        ty: &crate::component::Type,
+    ) -> Result<crate::component::Val> {
+        use crate::component::{Type, Val};
+        match (ty, self.state.get()) {
+            (Type::Own(_), ResourceState::NotInTable | ResourceState::Index(_))
+            | (Type::Borrow(_), ResourceState::Borrow) => {
+                Ok(Val::Resource(self.take_resource_any(store)?))
+            }
+            _ => bail!("resource payload ownership mismatch"),
+        }
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,

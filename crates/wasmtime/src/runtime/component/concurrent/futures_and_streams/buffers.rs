@@ -26,6 +26,7 @@ mod untyped {
     /// borrow on the original buffer passed in.
     pub struct UntypedWriteBuffer<'a> {
         element_type_id: TypeId,
+        len: for<'b> fn(&mut UntypedWriteBuffer<'b>) -> crate::Result<usize>,
         buf: SendSyncPtr<dyn WriteBuffer<()>>,
         _marker: marker::PhantomData<&'a mut dyn WriteBuffer<()>>,
     }
@@ -45,6 +46,7 @@ mod untyped {
         pub fn new<T: 'static>(buf: &'a mut dyn WriteBuffer<T>) -> UntypedWriteBuffer<'a> {
             UntypedWriteBuffer {
                 element_type_id: TypeId::of::<T>(),
+                len: |me| Ok(me.get_mut::<T>()?.remaining().len()),
                 // SAFETY: this is `unsafe` due to reading union fields. That
                 // is safe here because `typed` and `untyped` have the same size
                 // and we're otherwise reinterpreting a raw pointer with a type
@@ -59,6 +61,19 @@ mod untyped {
                 ),
                 _marker: marker::PhantomData,
             }
+        }
+
+        pub(crate) fn reborrow(&mut self) -> UntypedWriteBuffer<'_> {
+            UntypedWriteBuffer {
+                element_type_id: self.element_type_id,
+                len: self.len,
+                buf: self.buf,
+                _marker: marker::PhantomData,
+            }
+        }
+
+        pub(crate) fn len(&mut self) -> crate::Result<usize> {
+            (self.len)(self)
         }
 
         /// Acquires the underlying `WriteBuffer<T>` this was created with.

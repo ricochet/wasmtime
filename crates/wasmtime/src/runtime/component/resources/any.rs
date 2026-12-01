@@ -481,6 +481,14 @@ unsafe impl ComponentType for ResourceAny {
 }
 
 unsafe impl Lower for ResourceAny {
+    fn lower_to_val(
+        &self,
+        _store: &mut crate::store::StoreOpaque,
+        _ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        Ok(crate::component::Val::Resource(*self))
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         cx: &mut LowerContext<'_, T>,

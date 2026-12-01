@@ -1,9 +1,10 @@
-use crate::component::Instance;
 use crate::component::func::{Func, LiftContext, LowerContext};
 use crate::component::matching::InstanceType;
 use crate::component::storage::{storage_as_slice, storage_as_slice_mut};
+use crate::component::{Instance, Type, Val};
 use crate::hash_map::HashMap;
 use crate::prelude::*;
+use crate::store::StoreOpaque;
 use crate::{AsContextMut, StoreContext, StoreContextMut, ValRaw};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -583,6 +584,15 @@ pub unsafe trait ComponentVariant: ComponentType {
 /// be an internal implementation detail of Wasmtime at this time. It's
 /// recommended to use the `#[derive(Lower)]` implementation instead.
 pub unsafe trait Lower: ComponentType {
+    /// Moves a producer item into a dynamic host reader within the same store.
+    #[doc(hidden)]
+    fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+        bail!(
+            "dynamic lowering unavailable for {}",
+            core::any::type_name::<Self>()
+        )
+    }
+
     /// Performs the "lower" function in the linear memory version of the
     /// canonical ABI.
     ///
@@ -800,6 +810,10 @@ macro_rules! forward_lowers {
     )*) => ($(
         $(#[$attr])*
         unsafe impl <$($generics)*> Lower for $a {
+            fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+                <$b as Lower>::lower_to_val(self, store, ty)
+            }
+
             fn linear_lower_to_flat<U>(
                 &self,
                 cx: &mut LowerContext<'_, U>,
@@ -915,6 +929,10 @@ macro_rules! integers {
         }
 
         unsafe impl Lower for $primitive {
+            fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+                Ok(Val::$ty(*self))
+            }
+
             #[inline]
             #[allow(trivial_numeric_casts, reason = "macro-generated code")]
             fn linear_lower_to_flat<T>(
@@ -1043,6 +1061,10 @@ macro_rules! floats {
         }
 
         unsafe impl Lower for $float {
+            fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+                Ok(Val::$ty(*self))
+            }
+
             #[inline]
             fn linear_lower_to_flat<T>(
                 &self,
@@ -1160,6 +1182,10 @@ unsafe impl ComponentType for bool {
 }
 
 unsafe impl Lower for bool {
+    fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+        Ok(Val::Bool(*self))
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         _cx: &mut LowerContext<'_, T>,
@@ -1227,6 +1253,10 @@ unsafe impl ComponentType for char {
 }
 
 unsafe impl Lower for char {
+    fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+        Ok(Val::Char(*self))
+    }
+
     #[inline]
     fn linear_lower_to_flat<T>(
         &self,
@@ -1340,6 +1370,10 @@ unsafe impl ComponentType for str {
 }
 
 unsafe impl Lower for str {
+    fn lower_to_val(&self, _store: &mut StoreOpaque, _ty: &Type) -> Result<Val> {
+        Ok(Val::String(self.into()))
+    }
+
     fn linear_lower_to_flat<T>(
         &self,
         cx: &mut LowerContext<'_, T>,
@@ -1683,6 +1717,18 @@ unsafe impl<T> Lower for [T]
 where
     T: Lower,
 {
+    fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+        let Type::List(list) = ty else {
+            bail!("expected list")
+        };
+        let item = list.ty();
+        Ok(Val::List(
+            self.iter()
+                .map(|v| v.lower_to_val(store, &item))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,
@@ -1999,6 +2045,19 @@ forward_type_impls! {
 macro_rules! map_lowers {
     ($(($($generics:tt)*) $a:ty,)*) => ($(
         unsafe impl <$($generics)*> Lower for $a {
+            fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+                let Type::Map(map) = ty else { bail!("expected map") };
+                let (key_type, value_type) = (map.key(), map.value());
+                let mut entries = Vec::with_capacity(self.len());
+                for (key, value) in self.iter() {
+                    entries.push((
+                        key.lower_to_val(store, &key_type)?,
+                        value.lower_to_val(store, &value_type)?,
+                    ));
+                }
+                Ok(Val::Map(entries))
+            }
+
             fn linear_lower_to_flat<U>(
                 &self,
                 cx: &mut LowerContext<'_, U>,
@@ -2456,6 +2515,17 @@ unsafe impl<T> Lower for Option<T>
 where
     T: Lower,
 {
+    fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+        let Type::Option(opt) = ty else {
+            bail!("expected option")
+        };
+        Ok(Val::Option(
+            self.as_ref()
+                .map(|v| v.lower_to_val(store, &opt.ty()).map(Box::new))
+                .transpose()?,
+        ))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,
@@ -2641,6 +2711,22 @@ where
     T: Lower,
     E: Lower,
 {
+    fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+        let Type::Result(res) = ty else {
+            bail!("expected result")
+        };
+        Ok(Val::Result(match self {
+            Ok(v) => Ok(res
+                .ok()
+                .map(|t| v.lower_to_val(store, &t).map(Box::new))
+                .transpose()?),
+            Err(v) => Err(res
+                .err()
+                .map(|t| v.lower_to_val(store, &t).map(Box::new))
+                .transpose()?),
+        }))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,
@@ -2958,6 +3044,16 @@ macro_rules! impl_component_ty_for_tuples {
         unsafe impl<$($t,)*> Lower for ($($t,)*)
             where $($t: Lower),*
         {
+            fn lower_to_val(&self, _store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+                let Type::Tuple(tuple) = ty else { bail!("expected tuple") };
+                let mut _types = tuple.types();
+                let ($($t,)*) = self;
+                Ok(Val::Tuple(vec![$({
+                    let ty = _types.next().ok_or_else(|| format_err!("missing tuple element"))?;
+                    $t.lower_to_val(_store, &ty)?
+                },)*]))
+            }
+
             fn linear_lower_to_flat<U>(
                 &self,
                 cx: &mut LowerContext<'_, U>,
@@ -3071,6 +3167,18 @@ unsafe impl<T, const N: usize> Lower for [T; N]
 where
     T: Lower,
 {
+    fn lower_to_val(&self, store: &mut StoreOpaque, ty: &Type) -> Result<Val> {
+        let Type::FixedLengthList(list) = ty else {
+            bail!("expected fixed length list")
+        };
+        let item = list.ty();
+        Ok(Val::FixedLengthList(
+            self.iter()
+                .map(|v| v.lower_to_val(store, &item))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,

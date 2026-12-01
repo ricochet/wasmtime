@@ -228,6 +228,14 @@ unsafe impl<T: 'static> ComponentType for Resource<T> {
 }
 
 unsafe impl<T: 'static> Lower for Resource<T> {
+    fn lower_to_val(
+        &self,
+        store: &mut crate::store::StoreOpaque,
+        ty: &crate::component::Type,
+    ) -> crate::Result<crate::component::Val> {
+        self.0.lower_to_val(store, ty)
+    }
+
     fn linear_lower_to_flat<U>(
         &self,
         cx: &mut LowerContext<'_, U>,

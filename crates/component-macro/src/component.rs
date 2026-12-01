@@ -698,6 +698,17 @@ impl Expander for LowerExpander {
     ) -> Result<TokenStream> {
         let internal = quote!(#wt::component::__internal);
 
+        let mut dynamic_fields = TokenStream::new();
+        for field in fields {
+            let ident = field.ident.as_ref().unwrap();
+            let name = find_rename(&field.attrs)?
+                .map(|s| s.value())
+                .unwrap_or_else(|| ident.to_string());
+            dynamic_fields.extend(quote! {
+                let field = fields.next().ok_or_else(|| #wt::format_err!("missing record field"))?;
+                values.push((#name.into(), #wt::component::Lower::lower_to_val(&self.#ident, store, &field.ty)?));
+            });
+        }
         let mut lowers = TokenStream::new();
         let mut stores = TokenStream::new();
 
@@ -727,6 +738,18 @@ impl Expander for LowerExpander {
 
         let expanded = quote! {
             unsafe impl #impl_generics #wt::component::Lower for #name #ty_generics #where_clause {
+                fn lower_to_val(
+                    &self,
+                    store: &mut #internal::StoreOpaque,
+                    ty: &#wt::component::Type,
+                ) -> #wt::Result<#wt::component::Val> {
+                    let #wt::component::Type::Record(record) = ty else { #wt::bail!("expected record") };
+                    let mut fields = record.fields();
+                    let mut values = #internal::Vec::new();
+                    #dynamic_fields
+                    Ok(#wt::component::Val::Record(values))
+                }
+
                 #[inline]
                 fn linear_lower_to_flat<T>(
                     &self,
@@ -767,6 +790,21 @@ impl Expander for LowerExpander {
     ) -> Result<TokenStream> {
         let internal = quote!(#wt::component::__internal);
 
+        let mut dynamic_cases = TokenStream::new();
+        for (index, VariantCase { ident, ty, .. }) in cases.iter().enumerate() {
+            if ty.is_some() {
+                dynamic_cases.extend(quote! { Self::#ident(value) => {
+                    let case = variant.cases().nth(#index).ok_or_else(|| #wt::format_err!("missing variant case"))?;
+                    let payload = case.ty.ok_or_else(|| #wt::format_err!("missing variant payload"))?;
+                    #wt::component::Val::Variant(case.name.into(), Some(#internal::Box::new(#wt::component::Lower::lower_to_val(value, store, &payload)?)))
+                }, });
+            } else {
+                dynamic_cases.extend(quote! { Self::#ident => {
+                    let case = variant.cases().nth(#index).ok_or_else(|| #wt::format_err!("missing variant case"))?;
+                    #wt::component::Val::Variant(case.name.into(), None)
+                }, });
+            }
+        }
         let mut lowers = TokenStream::new();
         let mut stores = TokenStream::new();
 
@@ -825,6 +863,15 @@ impl Expander for LowerExpander {
 
         let expanded = quote! {
             unsafe impl #impl_generics #wt::component::Lower for #name #ty_generics #where_clause {
+                fn lower_to_val(
+                    &self,
+                    store: &mut #internal::StoreOpaque,
+                    ty: &#wt::component::Type,
+                ) -> #wt::Result<#wt::component::Val> {
+                    let #wt::component::Type::Variant(variant) = ty else { #wt::bail!("expected variant") };
+                    Ok(match self { #dynamic_cases })
+                }
+
                 #[inline]
                 fn linear_lower_to_flat<T>(
                     &self,
@@ -882,6 +929,15 @@ impl Expander for LowerExpander {
 
         let expanded = quote! {
             unsafe impl #wt::component::Lower for #name {
+                fn lower_to_val(
+                    &self,
+                    _store: &mut #internal::StoreOpaque,
+                    ty: &#wt::component::Type,
+                ) -> #wt::Result<#wt::component::Val> {
+                    let #wt::component::Type::Enum(en) = ty else { #wt::bail!("expected enum") };
+                    Ok(#wt::component::Val::Enum(en.names().nth(*self as usize).ok_or_else(|| #wt::format_err!("missing enum case"))?.into()))
+                }
+
                 #[inline]
                 fn linear_lower_to_flat<T>(
                     &self,
@@ -1290,6 +1346,7 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
 
     let name = format_ident!("{}", flags.name);
 
+    let mut dynamic_flags = TokenStream::new();
     let mut constants = TokenStream::new();
     let mut rust_names = TokenStream::new();
     let mut component_names = TokenStream::new();
@@ -1299,6 +1356,10 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
 
         let component_name = rename.as_ref().unwrap_or(name);
         component_names.extend(quote!(#component_name,));
+        let flag = format_ident!("{}", name);
+        dynamic_flags.extend(
+            quote! { if self.contains(Self::#flag) { names.push(#component_name.into()); } },
+        );
 
         let fields = match size {
             FlagsSize::Size0 => quote!(),
@@ -1479,6 +1540,16 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
         #component_type_impl
 
         unsafe impl #wt::component::Lower for #name {
+            fn lower_to_val(
+                &self,
+                _store: &mut #internal::StoreOpaque,
+                _ty: &#wt::component::Type,
+            ) -> #wt::Result<#wt::component::Val> {
+                let mut names = #internal::Vec::new();
+                #dynamic_flags
+                Ok(#wt::component::Val::Flags(names))
+            }
+
             fn linear_lower_to_flat<T>(
                 &self,
                 cx: &mut #internal::LowerContext<'_, T>,
