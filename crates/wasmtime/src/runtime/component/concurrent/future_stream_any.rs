@@ -53,6 +53,54 @@ pub struct FutureAny {
 }
 
 impl FutureAny {
+    /// Relay a typed host producer whose guest-visible payload contains only portable values.
+    /// Returns `None` for guest producers or payloads requiring handle relocation.
+    #[cfg(feature = "std")]
+    pub fn relay_host_values<D: 'static>(
+        &self,
+        store: crate::StoreContextMut<D>,
+    ) -> Result<
+        Option<(
+            impl FnOnce(crate::StoreContextMut<D>) -> Result<Self> + Send + use<D>,
+            impl core::future::Future<Output = ()> + Send + use<D>,
+        )>,
+    > {
+        use futures_and_streams::host_relay;
+        let PayloadType::Guest(ty) = &self.ty else {
+            return Ok(None);
+        };
+        if !ty.ty().is_some_and(host_relay::portable) {
+            return Ok(None);
+        }
+        let Some((factory, done)) =
+            host_relay::open(store, self.idx, futures_and_streams::TransmitKind::Future)?
+        else {
+            return Ok(None);
+        };
+        let ty = self.ty.clone();
+        Ok(Some((
+            move |dst: crate::StoreContextMut<'_, D>| {
+                Ok(Self {
+                    idx: factory(dst)?,
+                    ty,
+                })
+            },
+            async move {
+                let _ = done.await;
+            },
+        )))
+    }
+
+    pub(super) fn index(&self) -> HostResourceIndex {
+        self.idx
+    }
+    pub(super) fn with_payload(idx: HostResourceIndex, ty: crate::component::Type) -> Self {
+        Self {
+            idx,
+            ty: PayloadType::Dynamic(ty),
+        }
+    }
+
     /// Attempts to convert this [`FutureAny`] to a [`FutureReader<T>`]
     /// with a statically known type.
     ///
@@ -85,6 +133,7 @@ impl FutureAny {
     {
         let store = store.as_context_mut();
         let ty = match store.0.transmit_origin(reader.idx())? {
+            TransmitOrigin::Dynamic(ty) => PayloadType::Dynamic(ty),
             TransmitOrigin::Host { .. } => PayloadType::new_host::<T>(),
             TransmitOrigin::GuestFuture(id, ty) => PayloadType::new_guest_future(store.0, id, ty),
             TransmitOrigin::GuestStream(..) => bail!("not a future"),
@@ -225,6 +274,54 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    /// Relay a typed host producer whose guest-visible payload contains only portable values.
+    /// Returns `None` for guest producers or payloads requiring handle relocation.
+    #[cfg(feature = "std")]
+    pub fn relay_host_values<D: 'static>(
+        &self,
+        store: crate::StoreContextMut<D>,
+    ) -> Result<
+        Option<(
+            impl FnOnce(crate::StoreContextMut<D>) -> Result<Self> + Send + use<D>,
+            impl core::future::Future<Output = ()> + Send + use<D>,
+        )>,
+    > {
+        use futures_and_streams::host_relay;
+        let PayloadType::Guest(ty) = &self.ty else {
+            return Ok(None);
+        };
+        if !ty.ty().is_some_and(host_relay::portable) {
+            return Ok(None);
+        }
+        let Some((factory, done)) =
+            host_relay::open(store, self.idx, futures_and_streams::TransmitKind::Stream)?
+        else {
+            return Ok(None);
+        };
+        let ty = self.ty.clone();
+        Ok(Some((
+            move |dst: crate::StoreContextMut<'_, D>| {
+                Ok(Self {
+                    idx: factory(dst)?,
+                    ty,
+                })
+            },
+            async move {
+                let _ = done.await;
+            },
+        )))
+    }
+
+    pub(super) fn index(&self) -> HostResourceIndex {
+        self.idx
+    }
+    pub(super) fn with_payload(idx: HostResourceIndex, ty: crate::component::Type) -> Self {
+        Self {
+            idx,
+            ty: PayloadType::Dynamic(ty),
+        }
+    }
+
     /// Attempts to convert this [`StreamAny`] to a [`StreamReader<T>`]
     /// with a statically known type.
     ///
@@ -257,6 +354,7 @@ impl StreamAny {
     {
         let store = store.as_context_mut();
         let ty = match store.0.transmit_origin(reader.idx())? {
+            TransmitOrigin::Dynamic(ty) => PayloadType::Dynamic(ty),
             TransmitOrigin::Host { .. } => PayloadType::new_host::<T>(),
             TransmitOrigin::GuestStream(id, ty) => PayloadType::new_guest_stream(store.0, id, ty),
             TransmitOrigin::GuestFuture(..) => bail!("not a stream"),
@@ -360,6 +458,7 @@ unsafe impl Lift for StreamAny {
 
 #[derive(Debug, Clone, PartialEq)]
 enum PayloadType<T> {
+    Dynamic(crate::component::Type),
     Guest(T),
     Host(TypeId),
 }
@@ -401,6 +500,7 @@ impl<T> PayloadType<T> {
         P: ComponentType + 'static,
     {
         match self {
+            Self::Dynamic(_) => bail!("dynamic payload requires a dynamic host reader"),
             Self::Guest(ty) => equivalent(ty),
             Self::Host(id) => {
                 if *id == TypeId::of::<P>() {

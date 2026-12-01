@@ -42,6 +42,8 @@ use wasmtime_environ::component::{
 pub use buffers::{ReadBuffer, VecBuffer, WriteBuffer};
 
 mod buffers;
+#[cfg(feature = "std")]
+pub(super) mod host_relay;
 
 /// Enum for distinguishing between a stream or future in functions that handle
 /// both.
@@ -870,10 +872,31 @@ impl<'a, T> Source<'a, T> {
     }
 
     /// Accept zero or more items from the writer.
-    pub fn read<B, S: AsContextMut>(&mut self, mut store: S, buffer: &mut B) -> Result<()>
+    pub fn read<B, S: AsContextMut>(&mut self, store: S, buffer: &mut B) -> Result<()>
     where
         T: func::Lift + 'static,
         B: ReadBuffer<T>,
+    {
+        self.read_with(store, buffer, |cx, ty, buffer, address, offset, count| {
+            lift(cx, ty, buffer, address + T::SIZE32 * offset, count)
+        })
+    }
+
+    fn read_with<B: ReadBuffer<T>, S: AsContextMut>(
+        &mut self,
+        mut store: S,
+        buffer: &mut B,
+        lift_items: impl FnOnce(
+            &mut LiftContext<'_>,
+            Option<InterfaceType>,
+            &mut B,
+            usize,
+            usize,
+            usize,
+        ) -> Result<()>,
+    ) -> Result<()>
+    where
+        T: 'static,
     {
         if let Some(input) = &mut self.host_buffer {
             let count = input.remaining().len().min(buffer.remaining_capacity());
@@ -901,14 +924,14 @@ impl<'a, T> Source<'a, T> {
             let cx = &mut LiftContext::new(store.0.store_opaque_mut(), options, instance)?;
             let ty = ty.payload(cx.types);
             let old_remaining = buffer.remaining_capacity();
-            lift::<T, B>(
+            lift_items(
                 cx,
                 ty.copied(),
                 buffer,
-                address + (T::SIZE32 * guest_offset.as_usize()),
+                address,
+                guest_offset.as_usize(),
                 count.as_usize() - guest_offset.as_usize(),
             )?;
-
             let transmit = store.0.concurrent_state_mut()?.get_mut(self.id)?;
 
             let ReadState::HostReady { guest_offset, .. } = &mut transmit.read else {
@@ -950,6 +973,88 @@ impl<'a, T> Source<'a, T> {
     }
 }
 
+/// Locate a slice of canonical payloads in a guest memory.
+fn payload_region(
+    abi: &CanonicalAbiInfo,
+    address: usize,
+    offset: usize,
+    count: usize,
+    memory_size: usize,
+) -> Result<(usize, usize)> {
+    let size = usize::try_from(abi.size32)?;
+    ensure!(
+        address % usize::try_from(abi.align32)? == 0,
+        "unaligned stream payload"
+    );
+    let start = offset
+        .checked_mul(size)
+        .and_then(|n| address.checked_add(n))
+        .ok_or_else(|| format_err!("stream payload offset overflow"))?;
+    ensure!(
+        count
+            .checked_mul(size)
+            .and_then(|n| start.checked_add(n))
+            .is_some_and(|end| end <= memory_size),
+        "stream payload out of bounds"
+    );
+    Ok((start, size))
+}
+
+impl Source<'_, Val> {
+    /// Lift payload values using the canonical ABI of the writing guest.
+    pub fn read_values<B: ReadBuffer<Val>>(
+        &mut self,
+        store: impl AsContextMut,
+        buffer: &mut B,
+    ) -> Result<()> {
+        self.read_with(store, buffer, |cx, ty, buffer, address, offset, count| {
+            let ty = ty.ok_or_else(|| format_err!("expected stream payload"))?;
+            let count = count.min(buffer.remaining_capacity());
+            let (start, size) = payload_region(
+                cx.types.canonical_abi(&ty),
+                address,
+                offset,
+                count,
+                cx.memory().len(),
+            )?;
+            cx.consume_fuel_array(count, size_of::<Val>())?;
+            for i in 0..count {
+                let at = start + i * size;
+                buffer.extend(iter::once(Val::load(cx, ty, &cx.memory()[at..at + size])?));
+            }
+            Ok(())
+        })
+    }
+}
+
+fn lower_values<D: 'static, B: WriteBuffer<Val>>(
+    store: StoreContextMut<D>,
+    instance: Instance,
+    options: OptionsIndex,
+    ty: TransmitIndex,
+    address: usize,
+    offset: usize,
+    count: usize,
+    buffer: &mut B,
+) -> Result<()> {
+    let cx = &mut LowerContext::new(store, options, instance);
+    let ty = *ty
+        .payload(cx.types)
+        .ok_or_else(|| format_err!("expected stream payload"))?;
+    let count = count.min(buffer.remaining().len());
+    let (start, size) = payload_region(
+        cx.types.canonical_abi(&ty),
+        address,
+        offset,
+        count,
+        cx.as_slice_mut().len(),
+    )?;
+    for (i, item) in buffer.remaining()[..count].iter().enumerate() {
+        item.store(cx, ty, start + i * size)?;
+    }
+    buffer.skip(count);
+    Ok(())
+}
 impl<'a> Source<'a, u8> {
     /// Return a `DirectSource` view of `self`.
     pub fn as_direct<D>(self, store: StoreContextMut<'a, D>) -> DirectSource<'a, D> {
@@ -1245,6 +1350,107 @@ pub struct FutureReader<T> {
     _phantom: PhantomData<T>,
 }
 
+struct SingleProducer<P>(P);
+
+impl<D, T: Send + Sync + 'static, P: FutureProducer<D, Item = T>> StreamProducer<D>
+    for SingleProducer<P>
+{
+    type Item = P::Item;
+    type Buffer = Option<P::Item>;
+
+    fn poll_produce<'a>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        store: StoreContextMut<D>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        // SAFETY: This is a standard pin-projection, and we never move
+        // out of `self`.
+        let producer = unsafe { self.map_unchecked_mut(|v| &mut v.0) };
+
+        Poll::Ready(Ok(
+            if let Some(value) = ready!(producer.poll_produce(cx, store, finish))? {
+                destination.set_buffer(Some(value));
+
+                // Here we return `StreamResult::Completed` even though
+                // we've produced the last item we'll ever produce.
+                // That's because the ABI expects
+                // `ReturnCode::Completed(1)` rather than
+                // `ReturnCode::Dropped(1)`.  In any case, we won't be
+                // called again since the future will have resolved.
+                StreamResult::Completed
+            } else {
+                StreamResult::Cancelled
+            },
+        ))
+    }
+}
+
+struct SingleConsumer<C>(C);
+
+impl<D: 'static, T: Send + Sync + 'static, C: FutureConsumer<D, Item = T>> StreamConsumer<D>
+    for SingleConsumer<C>
+{
+    type Item = T;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<D>,
+        mut source: Source<Self::Item>,
+        finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        // SAFETY: This is a standard pin-projection, and we never move
+        // out of `self`.
+        let consumer = unsafe { self.map_unchecked_mut(|v| &mut v.0) };
+
+        ready!(consumer.poll_consume(cx, store.as_context_mut(), source.reborrow(), finish))?;
+
+        Poll::Ready(Ok(if source.remaining(store)? == 0 {
+            // Here we return `StreamResult::Completed` even though
+            // we've consumed the last item we'll ever consume.  That's
+            // because the ABI expects `ReturnCode::Completed(1)` rather
+            // than `ReturnCode::Dropped(1)`.  In any case, we won't be
+            // called again since the future will have resolved.
+            StreamResult::Completed
+        } else {
+            StreamResult::Cancelled
+        }))
+    }
+}
+
+impl FutureAny {
+    /// Create a reader with a runtime-described payload.
+    pub fn new_values<S: AsContextMut>(
+        mut store: S,
+        ty: types::Type,
+        producer: impl FutureProducer<S::Data, Item = Val>,
+    ) -> Result<Self> {
+        let idx = store.as_context_mut().new_transmit_with(
+            TransmitKind::Future,
+            SingleProducer(producer),
+            TransmitOrigin::Dynamic(ty.clone()),
+            true,
+            lower_values,
+        )?;
+        Ok(Self::with_payload(idx, ty))
+    }
+
+    /// Deliver this reader's items as dynamic component values.
+    pub fn pipe_values<S: AsContextMut>(
+        self,
+        mut store: S,
+        consumer: impl FutureConsumer<S::Data, Item = Val> + Unpin,
+    ) -> Result<()> {
+        store.as_context_mut().set_consumer(
+            self.index(),
+            TransmitKind::Future,
+            SingleConsumer(consumer),
+        )
+    }
+}
+
 impl<T> FutureReader<T> {
     /// Create a new future with the specified producer.
     ///
@@ -1266,48 +1472,10 @@ impl<T> FutureReader<T> {
             "concurrency support is not enabled"
         );
 
-        struct Producer<P>(P);
-
-        impl<D, T: func::Lower + 'static, P: FutureProducer<D, Item = T>> StreamProducer<D>
-            for Producer<P>
-        {
-            type Item = P::Item;
-            type Buffer = Option<P::Item>;
-
-            fn poll_produce<'a>(
-                self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                store: StoreContextMut<D>,
-                mut destination: Destination<'a, Self::Item, Self::Buffer>,
-                finish: bool,
-            ) -> Poll<Result<StreamResult>> {
-                // SAFETY: This is a standard pin-projection, and we never move
-                // out of `self`.
-                let producer = unsafe { self.map_unchecked_mut(|v| &mut v.0) };
-
-                Poll::Ready(Ok(
-                    if let Some(value) = ready!(producer.poll_produce(cx, store, finish))? {
-                        destination.set_buffer(Some(value));
-
-                        // Here we return `StreamResult::Completed` even though
-                        // we've produced the last item we'll ever produce.
-                        // That's because the ABI expects
-                        // `ReturnCode::Completed(1)` rather than
-                        // `ReturnCode::Dropped(1)`.  In any case, we won't be
-                        // called again since the future will have resolved.
-                        StreamResult::Completed
-                    } else {
-                        StreamResult::Cancelled
-                    },
-                ))
-            }
-        }
-
-        Ok(Self::new_(
-            store
-                .as_context_mut()
-                .new_transmit(TransmitKind::Future, Producer(producer))?,
-        ))
+        Ok(Self::new_(store.as_context_mut().new_transmit(
+            TransmitKind::Future,
+            SingleProducer(producer),
+        )?))
     }
 
     pub(super) fn new_(idx: HostResourceIndex) -> Self {
@@ -1336,47 +1504,11 @@ impl<T> FutureReader<T> {
     where
         T: func::Lift + 'static,
     {
-        struct Consumer<C>(C);
-
-        impl<D: 'static, T: func::Lift + 'static, C: FutureConsumer<D, Item = T>> StreamConsumer<D>
-            for Consumer<C>
-        {
-            type Item = T;
-
-            fn poll_consume(
-                self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                mut store: StoreContextMut<D>,
-                mut source: Source<Self::Item>,
-                finish: bool,
-            ) -> Poll<Result<StreamResult>> {
-                // SAFETY: This is a standard pin-projection, and we never move
-                // out of `self`.
-                let consumer = unsafe { self.map_unchecked_mut(|v| &mut v.0) };
-
-                ready!(consumer.poll_consume(
-                    cx,
-                    store.as_context_mut(),
-                    source.reborrow(),
-                    finish
-                ))?;
-
-                Poll::Ready(Ok(if source.remaining(store)? == 0 {
-                    // Here we return `StreamResult::Completed` even though
-                    // we've consumed the last item we'll ever consume.  That's
-                    // because the ABI expects `ReturnCode::Completed(1)` rather
-                    // than `ReturnCode::Dropped(1)`.  In any case, we won't be
-                    // called again since the future will have resolved.
-                    StreamResult::Completed
-                } else {
-                    StreamResult::Cancelled
-                }))
-            }
-        }
-
-        store
-            .as_context_mut()
-            .set_consumer(self.idx, TransmitKind::Future, Consumer(consumer))
+        store.as_context_mut().set_consumer(
+            self.idx,
+            TransmitKind::Future,
+            SingleConsumer(consumer),
+        )
     }
 
     /// Transfer ownership of the read end of a future from a guest to the host.
@@ -1490,7 +1622,8 @@ fn typecheck_lowered_transmit<U>(
     let origin = cx.store.0.transmit_origin(idx)?;
     let dst = cx.instance_type();
     let equivalent = match origin {
-        TransmitOrigin::Host { typecheck } => {
+        TransmitOrigin::Dynamic(ty) => payload.is_some_and(|p| types::Type::from(p, &dst) == ty),
+        TransmitOrigin::Host { typecheck, .. } => {
             return typecheck(payload, &dst).context("future or stream payload types differ");
         }
         TransmitOrigin::GuestFuture(id, ty) => {
@@ -1673,6 +1806,35 @@ where
 pub struct StreamReader<T> {
     idx: HostResourceIndex,
     _phantom: PhantomData<T>,
+}
+
+impl StreamAny {
+    /// Create a reader with a runtime-described payload.
+    pub fn new_values<S: AsContextMut>(
+        mut store: S,
+        ty: types::Type,
+        producer: impl StreamProducer<S::Data, Item = Val>,
+    ) -> Result<Self> {
+        let idx = store.as_context_mut().new_transmit_with(
+            TransmitKind::Stream,
+            producer,
+            TransmitOrigin::Dynamic(ty.clone()),
+            true,
+            lower_values,
+        )?;
+        Ok(Self::with_payload(idx, ty))
+    }
+
+    /// Deliver this reader's items as dynamic component values.
+    pub fn pipe_values<S: AsContextMut>(
+        self,
+        mut store: S,
+        consumer: impl StreamConsumer<S::Data, Item = Val> + Unpin,
+    ) -> Result<()> {
+        store
+            .as_context_mut()
+            .set_consumer(self.index(), TransmitKind::Stream, consumer)
+    }
 }
 
 impl<T> StreamReader<T> {
@@ -2206,10 +2368,13 @@ struct TransmitState {
     pub(super) origin: TransmitOrigin,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub(super) enum TransmitOrigin {
+    Dynamic(types::Type),
     Host {
         /// Type-checks the producer's items against the guest-supplied payload.
+        #[cfg(feature = "std")]
+        relay: fn() -> Box<dyn Any>,
         typecheck: fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>,
     },
     GuestFuture(ComponentInstanceId, TypeFutureTableIndex),
@@ -2656,7 +2821,7 @@ impl StoreOpaque {
         let id = self.host_reader_rep(idx)?;
         let state = self.concurrent_state_mut()?;
         let state_id = state.get_mut(id)?.state;
-        Ok(state.get_mut(state_id)?.origin)
+        Ok(state.get_mut(state_id)?.origin.clone())
     }
 
     /// Insert `id` within the store, returning a `HostResourceIndex` suitable
@@ -2683,18 +2848,50 @@ impl StoreOpaque {
 
 impl<T> StoreContextMut<'_, T> {
     fn new_transmit<P: StreamProducer<T>>(
-        mut self,
+        self,
         kind: TransmitKind,
         producer: P,
     ) -> Result<HostResourceIndex>
     where
-        P::Item: func::Lower,
+        P::Item: func::Lower + func::Lift,
+    {
+        self.new_transmit_with(
+            kind,
+            producer,
+            TransmitOrigin::Host {
+                typecheck: types::typecheck_payload::<P::Item>,
+                #[cfg(feature = "std")]
+                relay: host_relay::setup::<T, P::Item>,
+            },
+            P::Item::MAY_REQUIRE_REALLOC,
+            |store, instance, options, ty, address, offset, count, buffer| {
+                lower(
+                    store,
+                    instance,
+                    options,
+                    ty,
+                    address + P::Item::SIZE32 * offset,
+                    count,
+                    buffer,
+                )
+            },
+        )
+    }
+
+    fn new_transmit_with<P: StreamProducer<T>>(
+        mut self,
+        kind: TransmitKind,
+        producer: P,
+        origin: TransmitOrigin,
+        realloc: bool,
+        lower_items: PayloadWriter<T, P::Buffer>,
+    ) -> Result<HostResourceIndex>
+    where
+        P::Item: Send + Sync + 'static,
     {
         let token = StoreToken::new(self.as_context_mut());
         let state = self.0.concurrent_state_mut()?;
-        let (_, read) = state.new_transmit(TransmitOrigin::Host {
-            typecheck: types::typecheck_payload::<P::Item>,
-        })?;
+        let (_, read) = state.new_transmit(origin)?;
         let producer = Arc::new(LockedState::new((Box::pin(producer), P::Buffer::default())));
         let id = state.get_mut(read)?.state;
         let mut dropped = false;
@@ -2841,7 +3038,7 @@ impl<T> StoreContextMut<'_, T> {
                     drop(state);
 
                     if write_buffer {
-                        write(token, id, producer.clone(), kind).await?;
+                        write::<_, _, P::Item, _>(token, id, producer.clone(), kind, realloc, lower_items).await?;
                     }
 
                     Ok(if dropped {
@@ -3090,11 +3287,24 @@ impl<T> StoreContextMut<'_, T> {
     }
 }
 
-async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: WriteBuffer<T>>(
+type PayloadWriter<D, B> = fn(
+    StoreContextMut<D>,
+    Instance,
+    OptionsIndex,
+    TransmitIndex,
+    usize,
+    usize,
+    usize,
+    &mut B,
+) -> Result<()>;
+
+async fn write<D: 'static, P: Send + 'static, T: Send + Sync + 'static, B: WriteBuffer<T>>(
     token: StoreToken<D>,
     id: TableId<TransmitState>,
     pair: Arc<LockedState<(P, B)>>,
     kind: TransmitKind,
+    realloc: bool,
+    lower_items: PayloadWriter<D, B>,
 ) -> Result<()> {
     let (read, guest_offset) = tls::get(|store| {
         let transmit = store.concurrent_state_mut()?.get_mut(id)?;
@@ -3139,12 +3349,13 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                 let pair = pair.clone();
                 move |mut store: StoreContextMut<D>| {
                     let mut state = pair.take()?;
-                    lower::<T, B, D>(
+                    lower_items(
                         store.as_context_mut(),
                         instance,
                         options,
                         ty,
-                        address + (T::SIZE32 * guest_offset.as_usize()),
+                        address,
+                        guest_offset.as_usize(),
                         count.as_usize() - guest_offset.as_usize(),
                         &mut state.1,
                     )?;
@@ -3153,7 +3364,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             };
 
             if guest_offset < count {
-                if T::MAY_REQUIRE_REALLOC {
+                if realloc {
                     // For payloads which may require a realloc call, use a
                     // oneshot::channel and background task.  This is
                     // necessary because calling the guest while there are
