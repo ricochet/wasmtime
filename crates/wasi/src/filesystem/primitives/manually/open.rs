@@ -203,13 +203,26 @@ impl<'start> Context<'start> {
         // If there are more named components left, this will be a base
         // directory from which to open subsequent components, so use "path"
         // options (`O_PATH` on Linux).
-        let use_options = if self.components.is_empty() {
+        let mut use_options = if self.components.is_empty() {
             options.clone()
         } else {
             dir_options()
         };
 
         let dir_required = self.dir_required || use_options.dir_required;
+
+        // Opening a file can't create a directory, so if a directory is
+        // required, only look for an existing one. Otherwise, macOS and Linux
+        // fail with `EINVAL` for any path, and Windows creates a regular file.
+        let mut dir_must_not_exist = false;
+        if dir_required {
+            if use_options.create_new {
+                use_options = dir_options();
+                dir_must_not_exist = true;
+            } else {
+                use_options.create(false);
+            }
+        }
 
         match open_unchecked(
             &self.base,
@@ -240,6 +253,10 @@ impl<'start> Context<'start> {
                         // If `readlinkat` fails any other way, pass it on.
                         Err(err) => return Err(err),
                     }
+                }
+
+                if dir_must_not_exist {
+                    return Err(errors::already_exists());
                 }
 
                 // Normal case

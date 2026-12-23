@@ -6,6 +6,11 @@ pub(crate) fn no_such_file_or_directory() -> io::Error {
 }
 
 #[cold]
+pub(crate) fn already_exists() -> io::Error {
+    rustix::io::Errno::EXIST.into()
+}
+
+#[cold]
 pub(crate) fn is_directory() -> io::Error {
     rustix::io::Errno::ISDIR.into()
 }

@@ -1433,3 +1433,59 @@ fn trailing_slash_requires_a_directory() {
         assert!(p::stat(&start, "sym_file/".as_ref(), p::FollowSymlinks::No).is_err());
     }
 }
+
+/// A path with a trailing slash never names a regular file, so opening one with
+/// `create` or `create_new` fails and doesn't create anything.
+#[test]
+fn trailing_slash_create() {
+    let tmpdir = tempfile::tempdir().unwrap();
+
+    check!(std::fs::create_dir(tmpdir.path().join("dir")));
+    check!(std::fs::write(tmpdir.path().join("file"), "contents"));
+
+    let start = check!(h::open_ambient_dir(tmpdir.path()));
+    if symlink_supported() {
+        check!(h::symlink(&start, "dir", "sym_dir"));
+        check!(h::symlink(&start, "file", "sym_file"));
+        check!(h::symlink(&start, "missing", "sym_missing"));
+    }
+
+    let mut create = p::OpenOptions::new();
+    create.write(true).create(true);
+    let mut create_truncate = p::OpenOptions::new();
+    create_truncate.write(true).create(true).truncate(true);
+    let mut create_new = p::OpenOptions::new();
+    create_new.write(true).create_new(true);
+
+    for (opts, dir_error) in [
+        (&create, std::io::ErrorKind::IsADirectory),
+        (&create_truncate, std::io::ErrorKind::IsADirectory),
+        (&create_new, std::io::ErrorKind::AlreadyExists),
+    ] {
+        for (path, expected) in [
+            ("missing/", std::io::ErrorKind::NotFound),
+            ("file/", std::io::ErrorKind::NotADirectory),
+            ("dir/", dir_error),
+            ("sym_missing/", std::io::ErrorKind::NotFound),
+            ("sym_file/", std::io::ErrorKind::NotADirectory),
+            ("sym_dir/", dir_error),
+        ] {
+            if path.starts_with("sym") && !symlink_supported() {
+                continue;
+            }
+            let err = p::open(&start, path.as_ref(), opts).expect_err(path);
+
+            // The error depends on the platform: Linux reports `IsADirectory`
+            // for all of these, for example.
+            if cfg!(target_os = "macos") {
+                assert_eq!(err.kind(), expected, "{path}: {err}");
+            }
+        }
+    }
+
+    assert!(!tmpdir.path().join("missing").exists());
+    assert_eq!(
+        check!(std::fs::read(tmpdir.path().join("file"))),
+        b"contents"
+    );
+}
